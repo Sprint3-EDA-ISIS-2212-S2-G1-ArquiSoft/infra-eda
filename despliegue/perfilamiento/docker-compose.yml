@@ -1,0 +1,46 @@
+# Nodo asg-perfilamiento: worker de perfilamiento (ms-cotizacion en MODE=worker).
+#
+# Misma imagen que la cotizacion en linea, pero:
+#  - no va detras del ALB (no recibe HTTP de negocio, solo expone /health);
+#  - lee distribucion.CreditoOriginado de SQS y publica la oferta en SNS;
+#  - pool de BD pequeno para no quitarle conexiones a la cotizacion en linea.
+#
+# Lo arranca user-data.sh. Las variables salen de .env (ver .env.example).
+services:
+  cotizacion-worker:
+    image: ${DOCKERHUB_USER}/ms-cotizacion:${TAG:-eda}
+    container_name: cotizacion-worker
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      MODE: worker
+      # BD de cotizacion (la misma RDS que usa la cotizacion en linea).
+      DB_HOST: ${DB_HOST}
+      DB_PORT: ${DB_PORT:-5432}
+      DB_USER: ${DB_USER:-cotizacion}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME:-cotizacion}
+      DB_SSL: "true"
+      DB_SYNCHRONIZE: "false"
+      DB_POOL_MAX: ${DB_POOL_MAX:-3}
+      # Open Data (terceros) y cache de score.
+      TERCEROS_URL: ${TERCEROS_URL}
+      REDIS_URL: ${REDIS_URL}
+      RESILIENCIA_HABILITADA: "true"
+      TERCEROS_TIMEOUT_MS: ${TERCEROS_TIMEOUT_MS:-700}
+      # Broker. AWS_ENDPOINT_URL vacio: SDK contra AWS real con el
+      # LabInstanceProfile de la instancia (sin llaves en el entorno).
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      SQS_COLA_CREDITOS_URL: ${SQS_COLA_CREDITOS_URL}
+      SNS_TOPIC_OFERTA_GENERADA_ARN: ${SNS_TOPIC_OFERTA_GENERADA_ARN}
+      # Tacticas: contrapresion = SQS_CONCURRENCIA x SQS_MAX_MENSAJES en vuelo.
+      SQS_CONCURRENCIA: ${SQS_CONCURRENCIA:-4}
+      SQS_MAX_MENSAJES: ${SQS_MAX_MENSAJES:-5}
+      PERFILAMIENTO_COSTO_MS: ${PERFILAMIENTO_COSTO_MS:-40}
+      METRICAS_INTERVALO_S: "10"
+    ports:
+      - "3000:3000"
+    logging:
+      driver: json-file
+      options: { max-size: "50m", max-file: "3" }

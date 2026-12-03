@@ -1,0 +1,185 @@
+# Experimento del ASR de escalabilidad del sprint 3 (originacion hipotecaria
+# por eventos) en LOCAL, antes de AWS.
+#
+# Supone los repos como carpetas hermanas de infra-eda:
+#   ../../ms-distribucion  ../../ms-cotizacion  ../../ms-terceros
+#   ../../ms-catalogo      ../../ms-identidad
+#
+# Uso:
+#   docker compose up -d --build                         # modo eda, 1 worker
+#   docker compose up -d --scale cotizacion-worker=3     # consumidores competidores
+#   ORIGINACION_MODO=sync docker compose up -d distribucion   # linea base
+#   docker compose kill cotizacion-worker                # falla de workers
+#
+# Puertos en el host: distribucion 3000, LocalStack 4566, Postgres de
+# cotizacion 5435 (para metricas.sql).
+x-aws-local: &aws-local
+  AWS_REGION: us-east-1
+  AWS_ENDPOINT_URL: http://localstack:4566
+  AWS_ACCESS_KEY_ID: test
+  AWS_SECRET_ACCESS_KEY: test
+
+x-cotizacion-env: &cotizacion-env
+  <<: *aws-local
+  NODE_ENV: production
+  PORT: 3000
+  DB_HOST: cotizacion-postgres
+  DB_PORT: 5432
+  DB_USER: cotizacion
+  DB_PASSWORD: cotizacion
+  DB_NAME: cotizacion
+  # El esquema lo crea init.sql, igual que en RDS.
+  DB_SYNCHRONIZE: "false"
+  TERCEROS_URL: http://terceros:3000
+  REDIS_URL: redis://cotizacion-redis:6379
+  RESILIENCIA_HABILITADA: "true"
+  TERCEROS_TIMEOUT_MS: "700"
+  PERFILAMIENTO_COSTO_MS: "${PERFILAMIENTO_COSTO_MS:-40}"
+  SNS_TOPIC_OFERTA_GENERADA_ARN: arn:aws:sns:us-east-1:000000000000:cotizacion-OfertaVidaHipotecarioGenerada
+  SQS_COLA_CREDITOS_URL: http://localstack:4566/000000000000/cotizacion--distribucion-CreditoOriginado
+
+services:
+  localstack:
+    image: localstack/localstack:3.8
+    ports: ["4566:4566"]
+    environment:
+      - SERVICES=sns,sqs
+    volumes:
+      - ../localstack/init:/etc/localstack/init/ready.d
+    healthcheck:
+      # ready.d termina cuando el script de colas acabo.
+      test: ["CMD-SHELL", "curl -sf localhost:4566/_localstack/init/ready | grep -q '\"completed\": true'"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  distribucion:
+    build: ../../ms-distribucion
+    environment:
+      <<: *aws-local
+      NODE_ENV: production
+      PORT: 3000
+      REDIS_URL: redis://distribucion-redis:6379
+      IDENTIDAD_URL: http://identidad:3000
+      CATALOGO_URL: http://catalogo:3000
+      COTIZACION_URL: http://cotizacion-api:3000
+      SUSCRIPCIONES_URL: http://localhost:9
+      SINIESTROS_URL: http://localhost:9
+      AUDITORIA_URL: http://localhost:9
+      RATE_LIMIT_ENABLED: "false"
+      CACHE_ENABLED: "true"
+      ORIGINACION_MODO: "${ORIGINACION_MODO:-eda}"
+      SNS_TOPIC_CREDITO_ORIGINADO_ARN: arn:aws:sns:us-east-1:000000000000:distribucion-CreditoOriginado
+      SQS_COLA_OFERTAS_URL: http://localstack:4566/000000000000/distribucion--cotizacion-OfertaVidaHipotecarioGenerada
+    ports: ["3000:3000"]
+    depends_on:
+      localstack: { condition: service_healthy }
+      distribucion-redis: { condition: service_healthy }
+
+  distribucion-redis:
+    image: redis:7-alpine
+    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 5s, retries: 10 }
+
+  # Cotizacion en linea (asg-cotizacion). En modo sync tambien atiende
+  # POST /perfilamientos: ahi es donde compite con la cotizacion.
+  cotizacion-api:
+    build: ../../ms-cotizacion
+    environment:
+      <<: *cotizacion-env
+      MODE: api
+      DB_POOL_MAX: "10"
+    cpus: 1.0
+    depends_on:
+      cotizacion-postgres: { condition: service_healthy }
+      cotizacion-redis: { condition: service_healthy }
+      localstack: { condition: service_healthy }
+
+  # Worker de perfilamiento (asg-perfilamiento): misma imagen, MODE=worker,
+  # con limite de CPU propio (separacion de cargas).
+  cotizacion-worker:
+    build: ../../ms-cotizacion
+    environment:
+      <<: *cotizacion-env
+      MODE: worker
+      DB_POOL_MAX: "3"
+      SQS_CONCURRENCIA: "${SQS_CONCURRENCIA:-4}"
+      SQS_MAX_MENSAJES: "${SQS_MAX_MENSAJES:-5}"
+    cpus: 1.0
+    depends_on:
+      cotizacion-postgres: { condition: service_healthy }
+      cotizacion-redis: { condition: service_healthy }
+      localstack: { condition: service_healthy }
+
+  cotizacion-postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: cotizacion
+      POSTGRES_USER: cotizacion
+      POSTGRES_PASSWORD: cotizacion
+    ports: ["5435:5432"]
+    volumes:
+      - ../../ms-cotizacion/database/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cotizacion -d cotizacion"]
+      interval: 5s
+      retries: 10
+
+  cotizacion-redis:
+    image: redis:7-alpine
+    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 5s, retries: 10 }
+
+  # Open Data simulado con 20-80 ms. SIMULAR_CAIDA_OPEN_DATA=true para la
+  # prueba de degradacion.
+  terceros:
+    build: ../../ms-terceros
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      SIMULAR_LATENCIA_MIN_MS: "20"
+      SIMULAR_LATENCIA_MAX_MS: "80"
+      SIMULAR_CAIDA_OPEN_DATA: "${SIMULAR_CAIDA_OPEN_DATA:-false}"
+
+  # Solo para la carga de cotizacion en linea (POST /cotizar).
+  catalogo:
+    build: ../../ms-catalogo
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      DB_HOST: catalogo-postgres
+      DB_PORT: 5432
+      DB_USER: catalogo
+      DB_PASSWORD: catalogo
+      DB_NAME: catalogo
+    depends_on:
+      catalogo-postgres: { condition: service_healthy }
+
+  catalogo-postgres:
+    image: postgres:16-alpine
+    environment: { POSTGRES_DB: catalogo, POSTGRES_USER: catalogo, POSTGRES_PASSWORD: catalogo }
+    volumes:
+      - ../../ms-catalogo/database/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U catalogo -d catalogo"], interval: 5s, retries: 10 }
+
+  identidad:
+    build: ../../ms-identidad
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      MODE: api
+      DB_HOST: identidad-postgres
+      DB_PRIMARY_HOST: identidad-postgres
+      DB_REPLICA_HOST: identidad-postgres
+      DB_PORT: 5432
+      DB_USER: identidad
+      DB_PASSWORD: identidad
+      DB_NAME: identidad
+      TERCEROS_URL: http://terceros:3000
+    depends_on:
+      identidad-postgres: { condition: service_healthy }
+
+  identidad-postgres:
+    image: postgres:16-alpine
+    environment: { POSTGRES_DB: identidad, POSTGRES_USER: identidad, POSTGRES_PASSWORD: identidad }
+    volumes:
+      - ../../ms-identidad/database/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U identidad -d identidad"], interval: 5s, retries: 10 }
