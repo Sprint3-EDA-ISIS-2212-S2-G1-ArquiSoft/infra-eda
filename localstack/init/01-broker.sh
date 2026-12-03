@@ -3,10 +3,9 @@ set -e
 SUBS="
 identidad-ConsentimientoRevocado:cotizacion,suscripciones,auditoria
 catalogo-ProductoActualizado:cotizacion,distribucion
-suscripciones-SuscripcionAprobada:emision,auditoria
+suscripciones-SuscripcionAprobada:auditoria
 suscripciones-SuscripcionRechazada:distribucion,auditoria
 emision-PolizaEmitida:distribucion,siniestros,auditoria
-emision-EmisionFallida:suscripciones,auditoria
 terceros-EventoParametricoDetectado:siniestros
 siniestros-SiniestroAprobado:distribucion,terceros,auditoria
 distribucion-AccesoRechazado:auditoria
