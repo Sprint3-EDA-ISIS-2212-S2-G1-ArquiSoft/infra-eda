@@ -1,0 +1,625 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Solventa sprint 3 - ASR de escalabilidad (originacion hipotecaria por eventos).
+  Despliega solo lo que usa el experimento: ALB interno, distribucion,
+  cotizacion en linea (+ catalogo), worker de perfilamiento, soporte
+  (identidad + terceros), infra (Redis), 2 RDS PostgreSQL 16, SNS/SQS y una
+  EC2 de carga con k6. Pensado para AWS Academy Learner Lab (LabInstanceProfile).
+
+Parameters:
+  DockerHubUser:
+    Type: String
+    Default: ivonnemariana04
+    Description: Usuario de Docker Hub con las imagenes ms-* y solventa-tools.
+  ImageTag:
+    Type: String
+    Default: eda
+  DbPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    AllowedPattern: '[A-Za-z0-9]+'
+    ConstraintDescription: Solo letras y numeros, minimo 8.
+    Description: Clave maestra de las dos RDS (solo letras y numeros).
+  OriginacionModo:
+    Type: String
+    Default: eda
+    AllowedValues: [eda, sync]
+    Description: eda = eventos (tacticas) | sync = linea base sincrona.
+  WorkerCount:
+    Type: Number
+    Default: 2
+    MinValue: 0
+    MaxValue: 4
+    Description: Instancias del worker de perfilamiento (consumidores competidores).
+  PerfilamientoCostoMs:
+    Type: Number
+    Default: 40
+    Description: Costo de CPU simulado del modelo de riesgo por originacion (ms).
+  SqsConcurrencia:
+    Type: Number
+    Default: 4
+  SqsMaxMensajes:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    MaxValue: 10
+  OnlineInstances:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 4
+    Description: Instancias de asg-cotizacion y de asg-distribucion.
+  InstanceType:
+    Type: String
+    Default: t3.small
+    AllowedValues: [t3.micro, t3.small, t3.medium]
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Default: vockey
+  DbEngineVersion:
+    Type: String
+    Default: '16.14'
+    Description: >-
+      Version de PostgreSQL 16 para las RDS. Si AWS la rechaza, mira las
+      disponibles en RDS > Create database > Engine version y pon una 16.x.
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  # ------------------------------------------------------------------ Red
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.30.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags: [{ Key: Name, Value: solventa-eda }]
+  Igw:
+    Type: AWS::EC2::InternetGateway
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: { VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw }
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.30.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: solventa-eda-a }]
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.30.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: solventa-eda-b }]
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties: { VpcId: !Ref Vpc }
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref Igw
+  SubnetARoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref SubnetA, RouteTableId: !Ref RouteTable }
+  SubnetBRoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref SubnetB, RouteTableId: !Ref RouteTable }
+
+  # ------------------------------------------------------- Security groups
+  # Las EC2 estan en subred publica (salida a Docker Hub, SNS y SQS sin NAT)
+  # pero solo aceptan trafico entre ellas y SSH.
+  SgApp:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Nodos de Solventa (trafico interno + SSH)
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: 0.0.0.0/0 }
+      Tags: [{ Key: Name, Value: sg-solventa-app }]
+  SgAppSelf:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref SgApp
+      IpProtocol: '-1'
+      SourceSecurityGroupId: !Ref SgApp
+  SgAppFromAlb:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref SgApp
+      IpProtocol: tcp
+      FromPort: 3000
+      ToPort: 3010
+      SourceSecurityGroupId: !Ref SgAlb
+  SgAlb:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ALB interno
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, SourceSecurityGroupId: !Ref SgApp }
+        - { IpProtocol: tcp, FromPort: 8081, ToPort: 8082, SourceSecurityGroupId: !Ref SgApp }
+  SgDb:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: RDS PostgreSQL
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref SgApp }
+
+  # ------------------------------------------------------------------ RDS
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Solventa eda
+      SubnetIds: [!Ref SubnetA, !Ref SubnetB]
+  # Catalogo no tiene opcion de SSL en su codigo: la RDS de soporte acepta
+  # conexiones sin SSL. La de cotizacion mantiene SSL obligatorio (DB_SSL=true).
+  DbParamsSoporte:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Description: Soporte sin SSL obligatorio
+      Family: postgres16
+      Parameters:
+        rds.force_ssl: '0'
+  RdsCotizacion:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: solventa-cotizacion
+      Engine: postgres
+      EngineVersion: !Ref DbEngineVersion
+      DBInstanceClass: db.t3.micro
+      AllocatedStorage: '20'
+      StorageType: gp2
+      DBName: cotizacion
+      MasterUsername: cotizacion
+      MasterUserPassword: !Ref DbPassword
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups: [!Ref SgDb]
+      PubliclyAccessible: false
+      MultiAZ: false
+      BackupRetentionPeriod: 0
+  RdsSoporte:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: solventa-soporte
+      Engine: postgres
+      EngineVersion: !Ref DbEngineVersion
+      DBInstanceClass: db.t3.micro
+      AllocatedStorage: '20'
+      StorageType: gp2
+      MasterUsername: solventa
+      MasterUserPassword: !Ref DbPassword
+      DBParameterGroupName: !Ref DbParamsSoporte
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups: [!Ref SgDb]
+      PubliclyAccessible: false
+      MultiAZ: false
+      BackupRetentionPeriod: 0
+
+  # -------------------------------------------------------------- SNS/SQS
+  TopicCreditoOriginado:
+    Type: AWS::SNS::Topic
+    Properties: { TopicName: distribucion-CreditoOriginado }
+  TopicOfertaGenerada:
+    Type: AWS::SNS::Topic
+    Properties: { TopicName: cotizacion-OfertaVidaHipotecarioGenerada }
+  ColaCreditosDlq:
+    Type: AWS::SQS::Queue
+    Properties: { QueueName: cotizacion--distribucion-CreditoOriginado-dlq }
+  ColaCreditos:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: cotizacion--distribucion-CreditoOriginado
+      VisibilityTimeout: 60
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ColaCreditosDlq.Arn
+        maxReceiveCount: 5
+  ColaOfertasDlq:
+    Type: AWS::SQS::Queue
+    Properties: { QueueName: distribucion--cotizacion-OfertaVidaHipotecarioGenerada-dlq }
+  ColaOfertas:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: distribucion--cotizacion-OfertaVidaHipotecarioGenerada
+      VisibilityTimeout: 60
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ColaOfertasDlq.Arn
+        maxReceiveCount: 5
+  PoliticaColas:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref ColaCreditos, !Ref ColaOfertas]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: sns.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt ColaCreditos.Arn
+            Condition: { ArnEquals: { 'aws:SourceArn': !Ref TopicCreditoOriginado } }
+          - Effect: Allow
+            Principal: { Service: sns.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt ColaOfertas.Arn
+            Condition: { ArnEquals: { 'aws:SourceArn': !Ref TopicOfertaGenerada } }
+  SubCreditos:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref TopicCreditoOriginado
+      Protocol: sqs
+      Endpoint: !GetAtt ColaCreditos.Arn
+      RawMessageDelivery: true
+  SubOfertas:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref TopicOfertaGenerada
+      Protocol: sqs
+      Endpoint: !GetAtt ColaOfertas.Arn
+      RawMessageDelivery: true
+
+  # ------------------------------------------------------------------ ALB
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: solventa-eda-interno
+      Scheme: internal
+      Subnets: [!Ref SubnetA, !Ref SubnetB]
+      SecurityGroups: [!Ref SgAlb]
+  TgDistribucion:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: tg-distribucion
+      VpcId: !Ref Vpc
+      Port: 3000
+      Protocol: HTTP
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 10
+      HealthyThresholdCount: 2
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: '10' }
+  TgCotizacion:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: tg-cotizacion
+      VpcId: !Ref Vpc
+      Port: 3005
+      Protocol: HTTP
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 10
+      HealthyThresholdCount: 2
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: '10' }
+  TgCatalogo:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: tg-catalogo
+      VpcId: !Ref Vpc
+      Port: 3004
+      Protocol: HTTP
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 10
+      HealthyThresholdCount: 2
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: '10' }
+  ListenerDistribucion:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions: [{ Type: forward, TargetGroupArn: !Ref TgDistribucion }]
+  ListenerCotizacion:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 8081
+      Protocol: HTTP
+      DefaultActions: [{ Type: forward, TargetGroupArn: !Ref TgCotizacion }]
+  ListenerCatalogo:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 8082
+      Protocol: HTTP
+      DefaultActions: [{ Type: forward, TargetGroupArn: !Ref TgCatalogo }]
+
+  # -------------------------------------------- Nodo infra (Redis + init BD)
+  NodoInfra:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyName
+      IamInstanceProfile: LabInstanceProfile
+      SubnetId: !Ref SubnetA
+      SecurityGroupIds: [!Ref SgApp]
+      Tags: [{ Key: Name, Value: solventa-infra }]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -x
+          dnf install -y docker && systemctl enable --now docker
+          # Redis de distribucion (6379) y de cotizacion, cache de score (6380).
+          docker run -d --restart unless-stopped --name redis-distribucion -p 6379:6379 redis:7-alpine
+          docker run -d --restart unless-stopped --name redis-cotizacion -p 6380:6379 redis:7-alpine
+          # Esquemas y semillas en las dos RDS (reintenta hasta que quede).
+          for i in $(seq 1 30); do
+            docker run --rm -e DB_PASSWORD='${DbPassword}' \
+              -e RDS_COTIZACION_HOST=${RdsCotizacion.Endpoint.Address} \
+              -e RDS_SOPORTE_HOST=${RdsSoporte.Endpoint.Address} \
+              ${DockerHubUser}/solventa-tools:${ImageTag} && break
+            sleep 20
+          done
+
+  # ------------------------------ Nodo soporte (identidad + terceros/Open Data)
+  NodoSoporte:
+    Type: AWS::EC2::Instance
+    DependsOn: NodoInfra
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyName
+      IamInstanceProfile: LabInstanceProfile
+      SubnetId: !Ref SubnetA
+      SecurityGroupIds: [!Ref SgApp]
+      Tags: [{ Key: Name, Value: solventa-soporte }]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -x
+          dnf install -y docker && systemctl enable --now docker
+          docker network create solventa
+          docker run -d --restart unless-stopped --name terceros --network solventa -p 3007:3000 \
+            -e NODE_ENV=production -e PORT=3000 \
+            -e SIMULAR_LATENCIA_MIN_MS=20 -e SIMULAR_LATENCIA_MAX_MS=80 \
+            -e SIMULACION_ADMIN_HABILITADA=true \
+            ${DockerHubUser}/ms-terceros:${ImageTag}
+          docker run -d --restart unless-stopped --name identidad --network solventa -p 3001:3000 \
+            -e NODE_ENV=production -e PORT=3000 -e MODE=api \
+            -e DB_HOST=${RdsSoporte.Endpoint.Address} \
+            -e DB_PRIMARY_HOST=${RdsSoporte.Endpoint.Address} \
+            -e DB_REPLICA_HOST=${RdsSoporte.Endpoint.Address} \
+            -e DB_PORT=5432 -e DB_USER=solventa -e DB_PASSWORD='${DbPassword}' \
+            -e DB_NAME=identidad -e DB_SSL=true \
+            -e TERCEROS_URL=http://terceros:3000 \
+            ${DockerHubUser}/ms-identidad:${ImageTag}
+
+  # ---------------------------------------------- asg-cotizacion (en linea)
+  LtCotizacion:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        KeyName: !Ref KeyName
+        IamInstanceProfile: { Name: LabInstanceProfile }
+        SecurityGroupIds: [!Ref SgApp]
+        Monitoring: { Enabled: true }
+        TagSpecifications:
+          - ResourceType: instance
+            Tags: [{ Key: Name, Value: solventa-cotizacion }]
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -x
+            dnf install -y docker && systemctl enable --now docker
+            docker run -d --restart unless-stopped --name cotizacion -p 3005:3000 \
+              -e NODE_ENV=production -e PORT=3000 -e MODE=api \
+              -e DB_HOST=${RdsCotizacion.Endpoint.Address} -e DB_PORT=5432 \
+              -e DB_USER=cotizacion -e DB_PASSWORD='${DbPassword}' -e DB_NAME=cotizacion \
+              -e DB_SSL=true -e DB_SYNCHRONIZE=false -e DB_POOL_MAX=10 \
+              -e TERCEROS_URL=http://${NodoSoporte.PrivateIp}:3007 \
+              -e REDIS_URL=redis://${NodoInfra.PrivateIp}:6380 \
+              -e RESILIENCIA_HABILITADA=true -e TERCEROS_TIMEOUT_MS=700 \
+              -e PERFILAMIENTO_COSTO_MS=${PerfilamientoCostoMs} \
+              -e AWS_REGION=${AWS::Region} \
+              -e SNS_TOPIC_OFERTA_GENERADA_ARN=${TopicOfertaGenerada} \
+              ${DockerHubUser}/ms-cotizacion:${ImageTag}
+            docker run -d --restart unless-stopped --name catalogo -p 3004:3000 \
+              -e NODE_ENV=production -e PORT=3000 \
+              -e DB_HOST=${RdsSoporte.Endpoint.Address} -e DB_PORT=5432 \
+              -e DB_USER=solventa -e DB_PASSWORD='${DbPassword}' -e DB_NAME=catalogo \
+              ${DockerHubUser}/ms-catalogo:${ImageTag}
+  AsgCotizacion:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    UpdatePolicy:
+      AutoScalingRollingUpdate: { MinInstancesInService: 0, MaxBatchSize: 1, PauseTime: PT60S }
+    Properties:
+      AutoScalingGroupName: asg-cotizacion
+      VPCZoneIdentifier: [!Ref SubnetA, !Ref SubnetB]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LtCotizacion
+        Version: !GetAtt LtCotizacion.LatestVersionNumber
+      MinSize: !Ref OnlineInstances
+      MaxSize: !Ref OnlineInstances
+      DesiredCapacity: !Ref OnlineInstances
+      TargetGroupARNs: [!Ref TgCotizacion, !Ref TgCatalogo]
+      HealthCheckType: EC2
+      MetricsCollection: [{ Granularity: 1Minute }]
+
+  # ------------------------------------------------------- asg-distribucion
+  LtDistribucion:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        KeyName: !Ref KeyName
+        IamInstanceProfile: { Name: LabInstanceProfile }
+        SecurityGroupIds: [!Ref SgApp]
+        Monitoring: { Enabled: true }
+        TagSpecifications:
+          - ResourceType: instance
+            Tags: [{ Key: Name, Value: solventa-distribucion }]
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -x
+            dnf install -y docker && systemctl enable --now docker
+            docker run -d --restart unless-stopped --name distribucion -p 3000:3000 \
+              -e NODE_ENV=production -e PORT=3000 \
+              -e REDIS_URL=redis://${NodoInfra.PrivateIp}:6379 \
+              -e IDENTIDAD_URL=http://${NodoSoporte.PrivateIp}:3001 \
+              -e CATALOGO_URL=http://${Alb.DNSName}:8082 \
+              -e COTIZACION_URL=http://${Alb.DNSName}:8081 \
+              -e SUSCRIPCIONES_URL=http://127.0.0.1:9 \
+              -e SINIESTROS_URL=http://127.0.0.1:9 \
+              -e AUDITORIA_URL=http://127.0.0.1:9 \
+              -e RATE_LIMIT_ENABLED=true -e CACHE_ENABLED=true \
+              -e ORIGINACION_MODO=${OriginacionModo} \
+              -e AWS_REGION=${AWS::Region} \
+              -e SNS_TOPIC_CREDITO_ORIGINADO_ARN=${TopicCreditoOriginado} \
+              -e SQS_COLA_OFERTAS_URL=${ColaOfertas} \
+              ${DockerHubUser}/ms-distribucion:${ImageTag}
+  AsgDistribucion:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: [ListenerCotizacion, ListenerCatalogo]
+    UpdatePolicy:
+      AutoScalingRollingUpdate: { MinInstancesInService: 0, MaxBatchSize: 1, PauseTime: PT60S }
+    Properties:
+      AutoScalingGroupName: asg-distribucion
+      VPCZoneIdentifier: [!Ref SubnetA, !Ref SubnetB]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LtDistribucion
+        Version: !GetAtt LtDistribucion.LatestVersionNumber
+      MinSize: !Ref OnlineInstances
+      MaxSize: !Ref OnlineInstances
+      DesiredCapacity: !Ref OnlineInstances
+      TargetGroupARNs: [!Ref TgDistribucion]
+      HealthCheckType: EC2
+      MetricsCollection: [{ Granularity: 1Minute }]
+
+  # ------------------------------------- asg-perfilamiento (worker, sin ALB)
+  LtPerfilamiento:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        KeyName: !Ref KeyName
+        IamInstanceProfile: { Name: LabInstanceProfile }
+        SecurityGroupIds: [!Ref SgApp]
+        Monitoring: { Enabled: true }
+        TagSpecifications:
+          - ResourceType: instance
+            Tags: [{ Key: Name, Value: solventa-perfilamiento }]
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -x
+            dnf install -y docker && systemctl enable --now docker
+            docker run -d --restart unless-stopped --name cotizacion-worker -p 3000:3000 \
+              -e NODE_ENV=production -e PORT=3000 -e MODE=worker \
+              -e DB_HOST=${RdsCotizacion.Endpoint.Address} -e DB_PORT=5432 \
+              -e DB_USER=cotizacion -e DB_PASSWORD='${DbPassword}' -e DB_NAME=cotizacion \
+              -e DB_SSL=true -e DB_SYNCHRONIZE=false -e DB_POOL_MAX=3 \
+              -e TERCEROS_URL=http://${NodoSoporte.PrivateIp}:3007 \
+              -e REDIS_URL=redis://${NodoInfra.PrivateIp}:6380 \
+              -e RESILIENCIA_HABILITADA=true -e TERCEROS_TIMEOUT_MS=700 \
+              -e PERFILAMIENTO_COSTO_MS=${PerfilamientoCostoMs} \
+              -e SQS_CONCURRENCIA=${SqsConcurrencia} -e SQS_MAX_MENSAJES=${SqsMaxMensajes} \
+              -e AWS_REGION=${AWS::Region} \
+              -e SQS_COLA_CREDITOS_URL=${ColaCreditos} \
+              -e SNS_TOPIC_OFERTA_GENERADA_ARN=${TopicOfertaGenerada} \
+              ${DockerHubUser}/ms-cotizacion:${ImageTag}
+  AsgPerfilamiento:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    UpdatePolicy:
+      AutoScalingRollingUpdate: { MinInstancesInService: 0, MaxBatchSize: 2, PauseTime: PT30S }
+    Properties:
+      AutoScalingGroupName: asg-perfilamiento
+      VPCZoneIdentifier: [!Ref SubnetA, !Ref SubnetB]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LtPerfilamiento
+        Version: !GetAtt LtPerfilamiento.LatestVersionNumber
+      MinSize: !Ref WorkerCount
+      MaxSize: !Ref WorkerCount
+      DesiredCapacity: !Ref WorkerCount
+      HealthCheckType: EC2
+      MetricsCollection: [{ Granularity: 1Minute }]
+
+  # ------------------------------------------------- EC2 de carga (k6)
+  NodoCarga:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: t3.medium
+      KeyName: !Ref KeyName
+      IamInstanceProfile: LabInstanceProfile
+      SubnetId: !Ref SubnetB
+      SecurityGroupIds: [!Ref SgApp]
+      Tags: [{ Key: Name, Value: solventa-carga-k6 }]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -x
+          dnf install -y docker postgresql16 && systemctl enable --now docker
+          curl -sSL https://github.com/grafana/k6/releases/download/v0.54.0/k6-v0.54.0-linux-amd64.tar.gz | tar xz -C /tmp
+          cp /tmp/k6-v0.54.0-linux-amd64/k6 /usr/local/bin/k6
+          mkdir -p /opt/experimento/resultados
+          for i in $(seq 1 20); do docker pull ${DockerHubUser}/solventa-tools:${ImageTag} && break; sleep 15; done
+          docker create --name tools ${DockerHubUser}/solventa-tools:${ImageTag}
+          docker cp tools:/experimento/. /opt/experimento/
+          docker rm tools
+          cat > /opt/experimento/correr.sh <<'EOF'
+          #!/bin/bash
+          # Uso: ./correr.sh <nombre-corrida> [opciones extra de k6]
+          cd /opt/experimento
+          NOMBRE=$1; shift
+          k6 run -e DISTRIBUCION_URL=http://${Alb.DNSName} -e CORRIDA=$NOMBRE \
+            --summary-export resultados/$NOMBRE.json "$@" carga-originaciones.js 2>&1 | tee resultados/$NOMBRE.log
+          EOF
+          cat > /opt/experimento/metricas.sh <<'EOF'
+          #!/bin/bash
+          # Uso: ./metricas.sh '2026-12-03T15:00:00Z'   (el "desde" que imprime k6)
+          cd /opt/experimento
+          PGPASSWORD='${DbPassword}' PGSSLMODE=require psql -h ${RdsCotizacion.Endpoint.Address} \
+            -U cotizacion -d cotizacion -v desde="'$1'" -f metricas.sql
+          EOF
+          cat > /opt/experimento/prueba.sh <<'EOF'
+          #!/bin/bash
+          # Una originacion de prueba y su consulta 3 s despues.
+          ALB=http://${Alb.DNSName}
+          SOCIO=123e4567-e89b-12d3-a456-426614174001
+          R=$(curl -s -X POST $ALB/originaciones -H 'Content-Type: application/json' -H "X-Socio-Id: $SOCIO" \
+            -d "{\"referenciaCredito\":\"PRUEBA-$(date +%s)\",\"documento\":\"1020304050\",\"montoCredito\":250000000,\"plazoMeses\":240,\"aceptaOpenData\":true}")
+          echo "$R"
+          ID=$(echo "$R" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+          sleep 3
+          curl -s $ALB/originaciones/$ID -H "X-Socio-Id: $SOCIO"; echo
+          EOF
+          chmod +x /opt/experimento/*.sh
+          chown -R ec2-user /opt/experimento
+
+Outputs:
+  AlbInterno:
+    Description: DNS del ALB interno (lo usa k6 desde el nodo de carga)
+    Value: !GetAtt Alb.DNSName
+  NodoCargaIp:
+    Description: IP publica del nodo k6 (ssh -i labsuser.pem ec2-user@IP)
+    Value: !GetAtt NodoCarga.PublicIp
+  RdsCotizacion:
+    Value: !GetAtt RdsCotizacion.Endpoint.Address
+  RdsSoporte:
+    Value: !GetAtt RdsSoporte.Endpoint.Address
+  ColaCreditos:
+    Value: !Ref ColaCreditos
+  ColaOfertas:
+    Value: !Ref ColaOfertas
+  TopicCreditoOriginado:
+    Value: !Ref TopicCreditoOriginado
+  TopicOfertaGenerada:
+    Value: !Ref TopicOfertaGenerada

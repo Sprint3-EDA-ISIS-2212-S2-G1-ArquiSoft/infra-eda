@@ -1,5 +1,9 @@
 # Despliegue en AWS · ASR de originación hipotecaria (sprint 3)
 
+> **Desde cero:** usa [cloudformation/](cloudformation/README.md), que crea todo
+> el experimento con una plantilla. Esta guía manual sirve para agregar el
+> experimento a una infraestructura que ya exista (la del repo paraguas).
+
 Orden recomendado. Cada paso dice cómo comprobar que quedó bien antes de
 seguir.
 
