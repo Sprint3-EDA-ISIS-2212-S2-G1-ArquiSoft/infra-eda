@@ -74,3 +74,36 @@ recibió de nuevo el CreditoOriginado), los consumidores lo deduplican.
 - Orden: no se requiere. Cada originación produce un solo CreditoOriginado y
   una sola oferta.
 - DLQ: `maxReceiveCount = 5`, `VisibilityTimeout = 60 s`.
+
+---
+
+## Journey: aprobación y desembolso seguro de siniestros (ASR de seguridad · Charlie, sprint 3)
+
+### siniestros.SiniestroAprobado · v1 (ECST tokenizado + AES-256-GCM)
+
+Un siniestro fue aprobado en `POST /siniestros/aprobar` de `ms-siniestros`.
+Antes de persistir en RDS o publicar en SNS, `ms-siniestros` tokeniza los datos
+personales (`nombre`, `documento`) y financieros (`PAN`) en **HashiCorp Vault**
+(KV v2), cifra el bloque sensible con **Vault Transit Engine (`AES-256-GCM96`)**
+y pasa el evento por el **filtro DLP** (bloquea 100% de PII/PAN/CVV en claro).
+
+| Campo de `data` | Tipo | Nota |
+|---|---|---|
+| siniestroId | uuid | Id del siniestro aprobado |
+| polizaId | uuid | Id de la póliza amparada |
+| numeroPoliza | string | Número de póliza (ej. `POL-001`) |
+| montoIndemnizacion | string (numeric 12,2) | Monto a desembolsar (COP) |
+| descripcionEvento | string | Descripción operativa no sensible |
+| tokenPii | string (`tok_pii_*`) | Token opaco del titular custodiado en Vault KV |
+| tokenPago | string (`tok_pay_*`) | Token opaco del medio de pago PCI en Vault KV |
+| metodoPagoEnmascarado | string (`****-****-****-XXXX`) | Solo últimos 4 dígitos permitidos por PCI-DSS |
+| payloadCifrado | string (`vault:v1:...`) | Ciphertext AES-256-GCM96 (Vault Transit); solo `ms-terceros` tiene política `decrypt` |
+| aprobadoEn | ISO-8601 | Timestamp de aprobación |
+
+### Garantías de seguridad y entrega
+
+- **0 bytes de PII/PAN en claro** en SNS, SQS, DLQ, logs y bases de datos (`siniestros`, `terceros`, `auditoria`).
+- **Mínimo privilegio en Vault:** `siniestros-policy` solo cifra/tokeniza; `terceros-pci-policy` solo descifra/detokeniza para ejecutar el desembolso PCI; `ms-auditoria` no tiene acceso a Vault (`403 Forbidden`).
+- **Cifrado en tránsito y reposo:** TLS 1.2+ hacia SNS/SQS (HTTPS 443) y RDS (`rds.force_ssl=1`, `DB_SSL=true`); `StorageEncrypted=true` en RDS y `SSE-SQS` (`SqsManagedSseEnabled=true`) en colas y DLQ.
+- **Compuerta DLP:** validación previa a SNS con algoritmo de Luhn + reglas de PII/CVV (`422 DLP_VIOLATION` ante cualquier fuga en claro).
+- **Idempotencia y at-least-once:** `desembolsos.event_id` y `desembolsos.siniestro_id` únicos en `ms-terceros`; `eventos_auditoria.event_id` único en `ms-auditoria`; DLQ con `maxReceiveCount = 5`.

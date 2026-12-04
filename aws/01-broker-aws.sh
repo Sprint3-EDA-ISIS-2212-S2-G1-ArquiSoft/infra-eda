@@ -32,9 +32,9 @@ for line in $SUBS; do
   echo "TOPIC $topic = $TOPIC_ARN"
   for c in ${consumers//,/ }; do
     q="$c--$topic"
-    DLQ_URL=$(aws sqs create-queue --queue-name "$q-dlq" --query QueueUrl --output text)
+    DLQ_URL=$(aws sqs create-queue --queue-name "$q-dlq" --attributes SqsManagedSseEnabled=true --query QueueUrl --output text)
     DLQ_ARN=$(aws sqs get-queue-attributes --queue-url "$DLQ_URL" --attribute-names QueueArn --query Attributes.QueueArn --output text)
-    Q_URL=$(aws sqs create-queue --queue-name "$q" --query QueueUrl --output text)
+    Q_URL=$(aws sqs create-queue --queue-name "$q" --attributes SqsManagedSseEnabled=true --query QueueUrl --output text)
     Q_ARN=$(aws sqs get-queue-attributes --queue-url "$Q_URL" --attribute-names QueueArn --query Attributes.QueueArn --output text)
 
     POLICY=$(cat <<EOF
@@ -46,7 +46,7 @@ EOF
     # no pelear con el escape de comillas anidadas.
     python3 - "$Q_URL" "$POLICY" "$REDRIVE" > /tmp/attrs.json <<'PY'
 import json, sys
-print(json.dumps({"Policy": sys.argv[2], "RedrivePolicy": sys.argv[3], "VisibilityTimeout": "60"}))
+print(json.dumps({"Policy": sys.argv[2], "RedrivePolicy": sys.argv[3], "VisibilityTimeout": "60", "SqsManagedSseEnabled": "true"}))
 PY
     aws sqs set-queue-attributes --queue-url "$Q_URL" --attributes file:///tmp/attrs.json
     aws sns subscribe --topic-arn "$TOPIC_ARN" --protocol sqs --notification-endpoint "$Q_ARN" \

@@ -1,0 +1,13 @@
+# Imagen liviana con los init.sql y los scripts de prueba del experimento de seguridad
+FROM node:20-alpine
+RUN apk add --no-cache postgresql16-client bash curl aws-cli jq
+WORKDIR /experimento
+COPY infra-eda/experimento-seguridad/scripts/package.json ./
+RUN npm install --omit=dev
+COPY infra-eda/experimento-seguridad/scripts/*.mjs ./
+COPY ms-siniestros/database/init.sql /sql/siniestros-init.sql
+COPY ms-terceros/database/init.sql /sql/terceros-init.sql
+COPY ms-auditoria/database/init.sql /sql/auditoria-init.sql
+COPY infra-eda/experimento-seguridad/init-rds-aws.sh /usr/local/bin/init-rds-aws.sh
+RUN chmod +x /usr/local/bin/init-rds-aws.sh
+CMD ["/usr/local/bin/init-rds-aws.sh"]

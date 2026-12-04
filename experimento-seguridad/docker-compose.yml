@@ -1,0 +1,160 @@
+# Entorno local completo para validar el experimento de seguridad (ASR Charlie)
+# antes de desplegar a AWS Learner Lab.
+# Uso (desde esta carpeta):
+#   docker compose up -d --build
+#   node scripts/correr-todo.mjs
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: solventa
+      POSTGRES_PASSWORD: solventa123
+      POSTGRES_DB: postgres
+    ports:
+      - "5439:5432"
+    volumes:
+      - ./init-postgres-local.sql:/docker-entrypoint-initdb.d/01-dbs.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U solventa"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  localstack:
+    image: localstack/localstack:3.8
+    environment:
+      SERVICES: sns,sqs
+      DEFAULT_REGION: us-east-1
+    ports:
+      - "4566:4566"
+    volumes:
+      - ./init-localstack.sh:/etc/localstack/init/ready.d/01-seguridad.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "awslocal sqs list-queues | grep -q terceros--siniestros-SiniestroAprobado"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  vault:
+    image: hashicorp/vault:1.17
+    command: server -dev -dev-root-token-id=solventa-root-dev -dev-listen-address=0.0.0.0:8200
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: solventa-root-dev
+      VAULT_ADDR: http://127.0.0.1:8200
+    ports:
+      - "8200:8200"
+    healthcheck:
+      test: ["CMD", "vault", "status"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  vault-init:
+    image: hashicorp/vault:1.17
+    depends_on:
+      vault:
+        condition: service_healthy
+    environment:
+      VAULT_ADDR: http://vault:8200
+      VAULT_ROOT_TOKEN: solventa-root-dev
+      VAULT_TOKEN_SINIESTROS: hvs.solventa-siniestros-enc
+      VAULT_TOKEN_TERCEROS: hvs.solventa-terceros-pci
+      VAULT_TOKEN_AUDITORIA: hvs.solventa-auditoria-denied
+    volumes:
+      - ./vault/init-vault.sh:/init-vault.sh:ro
+    entrypoint: ["/bin/sh", "/init-vault.sh"]
+
+  ms-siniestros:
+    build:
+      context: ../../ms-siniestros
+    depends_on:
+      postgres:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+      vault-init:
+        condition: service_completed_successfully
+    ports:
+      - "3006:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: solventa
+      DB_PASSWORD: solventa123
+      DB_NAME: siniestros
+      DB_SSL: "false"
+      DB_SYNCHRONIZE: "true"
+      AWS_REGION: us-east-1
+      AWS_ENDPOINT_URL: http://localstack:4566
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      SNS_TOPIC_SINIESTRO_APROBADO_ARN: arn:aws:sns:us-east-1:000000000000:siniestros-SiniestroAprobado
+      VAULT_ADDR: http://vault:8200
+      VAULT_TOKEN: hvs.solventa-siniestros-enc
+      VAULT_TRANSIT_KEY: solventa-pagos
+
+  ms-terceros:
+    build:
+      context: ../../ms-terceros
+    depends_on:
+      postgres:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+      vault-init:
+        condition: service_completed_successfully
+    ports:
+      - "3007:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: solventa
+      DB_PASSWORD: solventa123
+      DB_NAME: terceros
+      DB_SSL: "false"
+      AWS_REGION: us-east-1
+      AWS_ENDPOINT_URL: http://localstack:4566
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      SQS_COLA_SINIESTROS_URL: http://localstack:4566/000000000000/terceros--siniestros-SiniestroAprobado
+      SQS_CONCURRENCIA: "4"
+      SQS_MAX_MENSAJES: "10"
+      VAULT_ADDR: http://vault:8200
+      VAULT_TOKEN: hvs.solventa-terceros-pci
+      VAULT_TRANSIT_KEY: solventa-pagos
+      SIMULAR_LATENCIA_MIN_MS: "0"
+      SIMULAR_LATENCIA_MAX_MS: "0"
+
+  ms-auditoria:
+    build:
+      context: ../../ms-auditoria
+    depends_on:
+      postgres:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+    ports:
+      - "3008:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: solventa
+      DB_PASSWORD: solventa123
+      DB_NAME: auditoria
+      DB_SSL: "false"
+      DB_SYNCHRONIZE: "true"
+      AWS_REGION: us-east-1
+      AWS_ENDPOINT_URL: http://localstack:4566
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      SQS_COLA_SINIESTROS_URL: http://localstack:4566/000000000000/auditoria--siniestros-SiniestroAprobado
+      SQS_CONCURRENCIA: "4"
+      SQS_MAX_MENSAJES: "10"
+      # INTENCIONAL: SIN VAULT_ADDR NI VAULT_TOKEN (aislamiento PCI-DSS)
