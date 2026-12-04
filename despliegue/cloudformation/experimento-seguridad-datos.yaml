@@ -258,6 +258,7 @@ Resources:
           #!/bin/bash
           set -euxo pipefail
           dnf install -y docker && systemctl enable --now docker
+          usermod -aG docker ec2-user || true
           docker run -d --restart unless-stopped --name hashicorp-vault -p 8200:8200 \
             -e VAULT_DEV_ROOT_TOKEN_ID=solventa-root-aws \
             -e VAULT_ADDR=http://127.0.0.1:8200 \
@@ -318,6 +319,7 @@ Resources:
           #!/bin/bash
           set -euxo pipefail
           dnf install -y docker && systemctl enable --now docker
+          usermod -aG docker ec2-user || true
 
           # 1) Inicializar las 3 BDs logicas aisladas en RDS sobre TLS (PGSSLMODE=require)
           for i in $(seq 1 30); do
@@ -350,7 +352,7 @@ Resources:
             -e DB_SSL=true \
             -e AWS_REGION=${AWS::Region} \
             -e SQS_COLA_SINIESTROS_URL=${ColaTerceros} \
-            -e SQS_CONCURRENCIA=4 -e SQS_MAX_MENSAJES=10 \
+            -e SQS_CONCURRENCIA=2 -e SQS_MAX_MENSAJES=5 \
             -e VAULT_ADDR=http://${NodoVault.PrivateIp}:8200 \
             -e VAULT_TOKEN='${VaultTokenTerceros}' \
             -e VAULT_TRANSIT_KEY=solventa-pagos \
@@ -388,6 +390,7 @@ Resources:
           #!/bin/bash
           set -euxo pipefail
           dnf install -y docker jq && systemctl enable --now docker
+          usermod -aG docker ec2-user || true
           mkdir -p /opt/experimento/resultados
 
           cat > /opt/experimento/correr-todo.sh <<'EOF'

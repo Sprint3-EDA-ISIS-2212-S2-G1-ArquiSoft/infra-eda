@@ -59,12 +59,14 @@ function verificarAwsInfra() {
     { encoding: 'utf8' },
   ).trim();
 
-  let forceSsl = '1';
+  let forceSsl = '';
   if (rdsParamGroup) {
-    forceSsl = execSync(
-      `aws rds describe-db-parameters --region ${region} --db-parameter-group-name ${rdsParamGroup} --source user --query "Parameters[?ParameterName=='rds.force_ssl'].ParameterValue | [0]" --output text`,
+    const forceSslJson = execSync(
+      `aws rds describe-db-parameters --region ${region} --db-parameter-group-name ${rdsParamGroup} --query "Parameters[?ParameterName=='rds.force_ssl'].ParameterValue" --output json`,
       { encoding: 'utf8' },
     ).trim();
+    const valores = JSON.parse(forceSslJson || '[]');
+    forceSsl = String(valores[0] ?? '');
   }
 
   const sseTerceros = execSync(
@@ -93,12 +95,18 @@ export async function ejecutarPrueba1() {
   const erroresHttp = [];
   const tInicio = performance.now();
 
-  // Despacho controlado a ~20 TPS en ventanas de 1 segundo
-  for (let i = 0; i < casos.length; i += TPS) {
-    const tLote = performance.now();
-    const lote = casos.slice(i, i + TPS);
-    await Promise.all(
-      lote.map(async (caso) => {
+  // Despacho uniforme sostenido a 20 TPS (1 solicitud cada 50 ms) sin ráfagas artificiales
+  const intervaloMs = 1000 / TPS;
+  const promesasEnvio = [];
+  for (let i = 0; i < casos.length; i++) {
+    const objetivoMs = tInicio + i * intervaloMs;
+    const espera = objetivoMs - performance.now();
+    if (espera > 0) {
+      await new Promise((r) => setTimeout(r, espera));
+    }
+    const caso = casos[i];
+    promesasEnvio.push(
+      (async () => {
         try {
           const res = await fetch(`${SINIESTROS_URL}/siniestros/aprobar`, {
             method: 'POST',
@@ -125,13 +133,10 @@ export async function ejecutarPrueba1() {
         } catch (err) {
           erroresHttp.push({ error: String(err) });
         }
-      }),
+      })(),
     );
-    const transcurrido = performance.now() - tLote;
-    if (i + TPS < casos.length && transcurrido < 1000) {
-      await new Promise((r) => setTimeout(r, 1000 - transcurrido));
-    }
   }
+  await Promise.all(promesasEnvio);
 
   const duracionEnvioSeg = Math.round(((performance.now() - tInicio) / 1000) * 100) / 100;
   console.log(`→ Enviados ${respuestas.length}/${TOTAL} siniestros en ${duracionEnvioSeg} s (errores HTTP: ${erroresHttp.length})`);
