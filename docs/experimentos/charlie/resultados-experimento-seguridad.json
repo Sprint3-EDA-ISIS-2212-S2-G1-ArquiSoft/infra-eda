@@ -1,0 +1,110 @@
+{
+  "iniciadoEn": "2026-12-04T08:54:07.424Z",
+  "finalizadoEn": "2026-12-04T08:54:24.303Z",
+  "hipotesisCumplida": true,
+  "prueba1": {
+    "prueba": "Prueba 1 · Operación normal, cifrado y aislamiento PCI-DSS",
+    "siniestrosAprobados": 200,
+    "totalEsperados": 200,
+    "erroresHttp": 0,
+    "desembolsosCompletados": 200,
+    "eventosAuditados": 200,
+    "duplicadosReinyectadosIgnorados": 1,
+    "fugasPiiPanEnClaro": {
+      "sqsBroker": 0,
+      "bdSiniestros": 0,
+      "bdTerceros": 0,
+      "bdAuditoria": 0,
+      "total": 0
+    },
+    "latenciaVaultMs": {
+      "siniestrosTokenizeEncrypt": {
+        "muestras": 200,
+        "p50Ms": 4.23,
+        "p95Ms": 10.67,
+        "p99Ms": 31.69,
+        "maxMs": 57.02
+      },
+      "tercerosDecryptDetokenize": {
+        "muestras": 200,
+        "p50Ms": 3.96,
+        "p95Ms": 12.3,
+        "p99Ms": 67.05,
+        "maxMs": 96.79
+      },
+      "cumpleMetaP95Le50Ms": true
+    },
+    "infraestructuraAws": {
+      "modoAws": true,
+      "rdsStorageEncrypted": true,
+      "rdsForceSsl": true,
+      "sqsManagedSseEnabled": true
+    },
+    "cumple": true
+  },
+  "prueba2": {
+    "prueba": "Prueba 2 · Exfiltración / consumidor no autorizado desde SQS",
+    "mensajesInterceptadosSqs": 10,
+    "payloadCifradoEsVaultTransit": true,
+    "tokensOpacos": true,
+    "totalIntentosAtaqueVault": 60,
+    "totalRechazados": 60,
+    "totalExfiltrados": 0,
+    "porcentajeBloqueo": 100,
+    "detallePorPerfil": {
+      "ms-auditoria (auditoria-denied-policy)": {
+        "intentos": 15,
+        "rechazados": 15,
+        "tasaBloqueoPct": 100
+      },
+      "ms-siniestros (solo encrypt, sin read/decrypt)": {
+        "intentos": 15,
+        "rechazados": 15,
+        "tasaBloqueoPct": 100
+      },
+      "atacante con token forjado": {
+        "intentos": 15,
+        "rechazados": 15,
+        "tasaBloqueoPct": 100
+      },
+      "atacante sin token": {
+        "intentos": 15,
+        "rechazados": 15,
+        "tasaBloqueoPct": 100
+      }
+    },
+    "cumple": true
+  },
+  "prueba3": {
+    "prueba": "Prueba 3 · Bloqueo de fugas PII/PAN/CVV en claro (Filtro DLP)",
+    "totalIntentosFuga": 100,
+    "bloqueadosDlp422": 100,
+    "filtradosAlBroker": 0,
+    "deltaEventosPublicadosSns": 0,
+    "porcentajeBloqueo": 100,
+    "porCategoria": {
+      "panLuhn": {
+        "enviados": 35,
+        "bloqueados": 35
+      },
+      "piiEnClaro": {
+        "enviados": 35,
+        "bloqueados": 35
+      },
+      "cvvProhibido": {
+        "enviados": 30,
+        "bloqueados": 30
+      }
+    },
+    "metricasDlpServicio": {
+      "totalInspeccionados": 300,
+      "totalBloqueados": 100,
+      "bloqueosPorRegla": {
+        "PCI_PAN_LUHN": 35,
+        "PII_EN_CLARO": 70,
+        "PCI_CVV_EN_CLARO": 30
+      }
+    },
+    "cumple": true
+  }
+}
