@@ -12,9 +12,9 @@ set -eu
 export VAULT_ADDR="${VAULT_ADDR:-http://vault:8200}"
 export VAULT_TOKEN="${VAULT_ROOT_TOKEN:-solventa-root-dev}"
 
-TOKEN_SINIESTROS="${VAULT_TOKEN_SINIESTROS:-hvs.solventa-siniestros-enc}"
-TOKEN_TERCEROS="${VAULT_TOKEN_TERCEROS:-hvs.solventa-terceros-pci}"
-TOKEN_AUDITORIA="${VAULT_TOKEN_AUDITORIA:-hvs.solventa-auditoria-denied}"
+TOKEN_SINIESTROS="${VAULT_TOKEN_SINIESTROS:-solventa-siniestros-enc}"
+TOKEN_TERCEROS="${VAULT_TOKEN_TERCEROS:-solventa-terceros-pci}"
+TOKEN_AUDITORIA="${VAULT_TOKEN_AUDITORIA:-solventa-auditoria-denied}"
 
 echo "Esperando a Vault en $VAULT_ADDR ..."
 for i in $(seq 1 30); do

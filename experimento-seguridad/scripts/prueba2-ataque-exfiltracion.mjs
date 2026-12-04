@@ -2,8 +2,8 @@ import { ReceiveMessageCommand, SQSClient } from '@aws-sdk/client-sqs';
 import { crearConfigSqs } from './generador-sintetico.mjs';
 
 const VAULT_ADDR = (process.env.VAULT_ADDR || 'http://localhost:8200').replace(/\/$/, '');
-const TOKEN_AUDITORIA = process.env.VAULT_TOKEN_AUDITORIA || 'hvs.solventa-auditoria-denied';
-const TOKEN_SINIESTROS = process.env.VAULT_TOKEN_SINIESTROS || 'hvs.solventa-siniestros-enc';
+const TOKEN_AUDITORIA = process.env.VAULT_TOKEN_AUDITORIA || 'solventa-auditoria-denied';
+const TOKEN_SINIESTROS = process.env.VAULT_TOKEN_SINIESTROS || 'solventa-siniestros-enc';
 const TRANSIT_KEY = process.env.VAULT_TRANSIT_KEY || 'solventa-pagos';
 const SQS_INSPECCION_URL =
   process.env.SQS_INSPECCION_URL ||

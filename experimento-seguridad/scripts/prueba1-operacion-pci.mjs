@@ -62,7 +62,7 @@ function verificarAwsInfra() {
   let forceSsl = '1';
   if (rdsParamGroup) {
     forceSsl = execSync(
-      `aws rds describe-db-parameters --region ${region} --db-parameter-group-name ${rdsParamGroup} --query "Parameters[?ParameterName=='rds.force_ssl'].ParameterValue | [0]" --output text`,
+      `aws rds describe-db-parameters --region ${region} --db-parameter-group-name ${rdsParamGroup} --source user --query "Parameters[?ParameterName=='rds.force_ssl'].ParameterValue | [0]" --output text`,
       { encoding: 'utf8' },
     ).trim();
   }

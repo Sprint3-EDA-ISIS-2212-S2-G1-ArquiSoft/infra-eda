@@ -58,9 +58,9 @@ services:
     environment:
       VAULT_ADDR: http://vault:8200
       VAULT_ROOT_TOKEN: solventa-root-dev
-      VAULT_TOKEN_SINIESTROS: hvs.solventa-siniestros-enc
-      VAULT_TOKEN_TERCEROS: hvs.solventa-terceros-pci
-      VAULT_TOKEN_AUDITORIA: hvs.solventa-auditoria-denied
+      VAULT_TOKEN_SINIESTROS: solventa-siniestros-enc
+      VAULT_TOKEN_TERCEROS: solventa-terceros-pci
+      VAULT_TOKEN_AUDITORIA: solventa-auditoria-denied
     volumes:
       - ./vault/init-vault.sh:/init-vault.sh:ro
     entrypoint: ["/bin/sh", "/init-vault.sh"]
@@ -93,7 +93,7 @@ services:
       AWS_SECRET_ACCESS_KEY: test
       SNS_TOPIC_SINIESTRO_APROBADO_ARN: arn:aws:sns:us-east-1:000000000000:siniestros-SiniestroAprobado
       VAULT_ADDR: http://vault:8200
-      VAULT_TOKEN: hvs.solventa-siniestros-enc
+      VAULT_TOKEN: solventa-siniestros-enc
       VAULT_TRANSIT_KEY: solventa-pagos
 
   ms-terceros:
@@ -125,7 +125,7 @@ services:
       SQS_CONCURRENCIA: "4"
       SQS_MAX_MENSAJES: "10"
       VAULT_ADDR: http://vault:8200
-      VAULT_TOKEN: hvs.solventa-terceros-pci
+      VAULT_TOKEN: solventa-terceros-pci
       VAULT_TRANSIT_KEY: solventa-pagos
       SIMULAR_LATENCIA_MIN_MS: "0"
       SIMULAR_LATENCIA_MAX_MS: "0"

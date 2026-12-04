@@ -33,15 +33,15 @@ Parameters:
   VaultTokenSiniestros:
     Type: String
     NoEcho: true
-    Default: hvs.solventa-siniestros-enc-aws
+    Default: solventa-siniestros-enc-aws
   VaultTokenTerceros:
     Type: String
     NoEcho: true
-    Default: hvs.solventa-terceros-pci-aws
+    Default: solventa-terceros-pci-aws
   VaultTokenAuditoria:
     Type: String
     NoEcho: true
-    Default: hvs.solventa-auditoria-denied-aws
+    Default: solventa-auditoria-denied-aws
   LatestAmiId:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
