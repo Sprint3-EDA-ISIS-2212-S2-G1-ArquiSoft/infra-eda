@@ -21,9 +21,10 @@ suscripciones-SuscripcionRechazada:distribucion,auditoria
 emision-PolizaEmitida:distribucion,siniestros,auditoria
 terceros-EventoParametricoDetectado:siniestros
 siniestros-SiniestroAprobado:distribucion,terceros,auditoria
-distribucion-AccesoRechazado:auditoria
+distribucion-AccesoRechazado:auditoria,antifraude
 distribucion-CreditoOriginado:cotizacion,auditoria
 cotizacion-OfertaVidaHipotecarioGenerada:distribucion,auditoria
+antifraude-ActorBloqueado:distribucion
 "
 
 for line in $SUBS; do

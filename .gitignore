@@ -5,3 +5,15 @@ CLAUDE.md
 !.env.example
 resultados-experimento-seguridad.json
 *.log
+
+# ASR de deteccion (Martin): la PKI del gateway NO se versiona. Se regenera con
+# despliegue/gateway/certs/gen-certs.sh en cada maquina.
+despliegue/gateway/certs/*.key
+despliegue/gateway/certs/*.crt
+despliegue/gateway/certs/*.srl
+despliegue/gateway/certs/*.p12
+despliegue/antifraude/.env
+!despliegue/antifraude/.env.aws.example
+despliegue/antifraude/certs/
+experimento/certs/
+experimento/resultados/

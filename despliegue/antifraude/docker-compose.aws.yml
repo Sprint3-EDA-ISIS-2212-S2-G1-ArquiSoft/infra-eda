@@ -1,0 +1,213 @@
+# Solventa · EC2 unica del experimento del ASR de deteccion de sondeo de
+# alcance (Martin, sprint 3).
+#
+# Todo el sistema del experimento en una t3.large del Learner Lab:
+#
+#   internet --443 (mTLS)--> gateway --round-robin--> distribucion-1
+#                                                 \-> distribucion-2
+#                                                      |         |
+#                            redis (compartido) <------+         |
+#                                   ^                            |
+#                                   |                      SNS/SQS REALES
+#                              antifraude <--------------------- (AWS)
+#                                   |
+#                            postgres-antifraude
+#
+# Por que una sola EC2 y no la plantilla de CloudFormation con ALB + ASG: el
+# experimento mide que el bloqueo valga en TODAS las replicas, y eso depende de
+# que la blocklist viva en el Redis COMPARTIDO, no de que las replicas esten en
+# AZ distintas. Dos contenedores detras del upstream de nginx demuestran lo
+# mismo y se levantan en minutos. Queda declarado como recorte en el informe.
+#
+# SNS y SQS son los REALES de la cuenta del lab (no LocalStack): por eso NO se
+# define AWS_ENDPOINT_URL ni AWS_ACCESS_KEY_ID/SECRET. El SDK v3 toma las
+# credenciales del LabInstanceProfile de la instancia.
+services:
+  # --- Borde: mTLS y identidad del socio -----------------------------------
+  gateway:
+    image: nginx:alpine
+    container_name: gateway
+    restart: unless-stopped
+    volumes:
+      - ./nginx-antifraude.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./certs:/etc/nginx/certs:ro
+    ports:
+      # Lo UNICO abierto a internet. El 3000 de las replicas no se publica.
+      - "443:443"
+    depends_on: [distribucion-1, distribucion-2]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # --- Replica 1 ------------------------------------------------------------
+  distribucion-1: &distribucion
+    image: ${DOCKERHUB_USER}/ms-distribucion:${TAG:-antifraude}
+    container_name: distribucion-1
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      DISTRIBUCION_NAME: distribucion
+      REDIS_URL: redis://redis:6379
+      # Vecinos = los mocks del propio repo de Distribucion (mocks/*.json son
+      # los contratos REALES de cada vecino). Hacen falta para que el trafico
+      # LEGITIMO del experimento responda 2xx: la medida "degradacion <= 10 % y
+      # 0 errores 5xx" no se puede medir contra vecinos inexistentes.
+      #
+      # El sondeo del atacante no los toca: muere en el 403 del Validador (o en
+      # el de Cotizacion) ANTES de llamar a ninguno, y que muera antes es parte
+      # del resultado.
+      IDENTIDAD_URL: http://identidad-mock:3000
+      SUSCRIPCIONES_URL: http://suscripciones-mock:3000
+      SINIESTROS_URL: http://siniestros-mock:3000
+      CATALOGO_URL: http://catalogo-mock:3000
+      COTIZACION_URL: http://cotizacion-mock:3000
+      AUDITORIA_URL: http://auditoria-mock:3000
+      # Tacticas del sprint 2/3 que siguen activas.
+      RATE_LIMIT_ENABLED: "true"
+      RATE_LIMIT_TPS: ${RATE_LIMIT_TPS:-10}
+      RATE_LIMIT_BURST: ${RATE_LIMIT_BURST:-20}
+      CACHE_ENABLED: "true"
+      METRICAS_INTERVALO_S: "10"
+      # ASR de deteccion. false = corrida base, con la MISMA imagen.
+      ANTIFRAUDE_ENABLED: ${ANTIFRAUDE_ENABLED:-true}
+      BLOQUEO_TTL_SEGUNDOS: ${BLOQUEO_TTL_SEGUNDOS:-60}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      SNS_TOPIC_ACCESO_RECHAZADO_ARN: ${SNS_TOPIC_ACCESO_RECHAZADO_ARN}
+      SQS_COLA_BLOQUEOS_URL: ${SQS_COLA_BLOQUEOS_URL}
+      SQS_BLOQUEOS_CONCURRENCIA: "2"
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      default:
+        # Alias COMPARTIDO por las dos replicas: el DNS de Docker devuelve las
+        # dos IPs y el gateway reparte entre ellas (ver nginx-antifraude.conf).
+        aliases: [distribucion]
+    logging:
+      driver: json-file
+      options: { max-size: "50m", max-file: "3" }
+
+  # --- Replica 2: identica, otro contenedor --------------------------------
+  # Las dos consumen la MISMA cola de bloqueos (consumidores competidores): una
+  # sola escribe la blocklist, y las dos la leen. Eso es lo que hace que el
+  # bloqueo valga en el 100 % de replicas sin propagar nada entre instancias.
+  distribucion-2:
+    <<: *distribucion
+    container_name: distribucion-2
+
+  # --- Detector -------------------------------------------------------------
+  antifraude:
+    image: ${DOCKERHUB_USER}/ms-antifraude:${TAG:-antifraude}
+    container_name: antifraude
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 3008
+      DB_HOST: postgres-antifraude
+      DB_PORT: 5432
+      DB_USER: antifraude
+      DB_PASSWORD: ${DB_PASSWORD:-antifraude}
+      DB_NAME: antifraude
+      DB_SSL: "false"
+      DB_SYNCHRONIZE: "false"
+      # El MISMO Redis que Distribucion: aqui vive ventana:<socioId>.
+      REDIS_URL: redis://redis:6379
+      UMBRAL_RECHAZOS: ${UMBRAL_RECHAZOS:-10}
+      VENTANA_SEGUNDOS: ${VENTANA_SEGUNDOS:-30}
+      BLOQUEO_TTL_SEGUNDOS: ${BLOQUEO_TTL_SEGUNDOS:-60}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      SQS_COLA_RECHAZOS_URL: ${SQS_COLA_RECHAZOS_URL}
+      SNS_TOPIC_ACTOR_BLOQUEADO_ARN: ${SNS_TOPIC_ACTOR_BLOQUEADO_ARN}
+      SQS_CONCURRENCIA: "2"
+      SQS_MAX_MENSAJES: "10"
+    ports:
+      # Solo dentro de la instancia (se consulta con curl por SSH): GET /incidentes.
+      - "127.0.0.1:3008:3008"
+    depends_on:
+      postgres-antifraude:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options: { max-size: "50m", max-file: "3" }
+
+  # --- Redis COMPARTIDO: cuotas, scopes, ventana y blocklist ---------------
+  redis:
+    image: redis:7-alpine
+    container_name: redis
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # --- BD de Antifraude -----------------------------------------------------
+  # En la plantilla completa esto es una RDS db.t3.micro con StorageEncrypted y
+  # rds.force_ssl=1. Aqui es un contenedor por tiempo de montaje; el cifrado en
+  # transito hacia SNS/SQS (HTTPS 443) y SSE-SQS en las colas si se mantienen.
+  postgres-antifraude:
+    image: postgres:16-alpine
+    container_name: postgres-antifraude
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: antifraude
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-antifraude}
+      POSTGRES_DB: antifraude
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5437:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U antifraude"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # --- Mocks de los seis vecinos -------------------------------------------
+  # Los seis corren el MISMO servidor generico (mocks/server.js de
+  # ms-distribucion) y se diferencian solo por su JSON de rutas, igual que en el
+  # docker-compose.local.yml de ese repo. Son los contratos reales: por eso el
+  # trafico legitimo del experimento es representativo y no un /health vacio.
+  identidad-mock: &mock
+    image: node:20-alpine
+    restart: unless-stopped
+    container_name: identidad-mock
+    environment: { MOCK_NAME: identidad, MOCK_CONFIG: /app/mocks/identidad.json }
+    volumes: [./mocks:/app/mocks:ro]
+    command: ["node", "/app/mocks/server.js"]
+
+  catalogo-mock:
+    <<: *mock
+    container_name: catalogo-mock
+    environment: { MOCK_NAME: catalogo, MOCK_CONFIG: /app/mocks/catalogo.json }
+
+  cotizacion-mock:
+    <<: *mock
+    container_name: cotizacion-mock
+    environment: { MOCK_NAME: cotizacion, MOCK_CONFIG: /app/mocks/cotizacion.json }
+
+  suscripciones-mock:
+    <<: *mock
+    container_name: suscripciones-mock
+    environment: { MOCK_NAME: suscripciones, MOCK_CONFIG: /app/mocks/suscripciones.json }
+
+  siniestros-mock:
+    <<: *mock
+    container_name: siniestros-mock
+    environment: { MOCK_NAME: siniestros, MOCK_CONFIG: /app/mocks/siniestros.json }
+
+  auditoria-mock:
+    <<: *mock
+    container_name: auditoria-mock
+    environment: { MOCK_NAME: auditoria, MOCK_CONFIG: /app/mocks/auditoria.json }
+
+volumes:
+  pgdata:
